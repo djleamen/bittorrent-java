@@ -8,313 +8,236 @@
  */
 
 import com.google.gson.Gson;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.Socket;
+import com.google.gson.GsonBuilder;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.security.SecureRandom;
-import java.util.Arrays;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.stream.IntStream;
 
 public class Main {
-  private static final Gson gson = new Gson();
+  private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+  private static final HexFormat HEX = HexFormat.of();
+  /** Sent to trackers as the bytes left when only a magnet link is known. */
+  private static final long UNKNOWN_LENGTH = 999;
 
-  public static void main(String[] args) throws Exception {
-    String command = args[0];
+  private static final String USAGE = """
+      Usage: your_program.sh <command>
 
-    if ("decode".equals(command)) {
-      Object decoded;
-      try {
-        decoded = BencodeDecoder.decodeBencode(args[1]);
-      } catch (RuntimeException e) {
-        System.out.println(e.getMessage());
-        return;
+        decode <bencoded value>                       Print a value as JSON
+        info <torrent>                                Describe a torrent file
+        peers <torrent>                               List peers
+        handshake <torrent> <host:port>               Print the ID of a peer
+        download_piece -o <output> <torrent> <index>  Download one piece
+        download -o <output> <torrent>                Download the file
+
+        magnet_parse <link>                           Describe a magnet link
+        magnet_handshake <link>                       Print the IDs of a peer
+        magnet_info <link>                            Describe the torrent of a link
+        magnet_download_piece -o <output> <link> <index>
+        magnet_download -o <output> <link>
+      """;
+
+  /** A torrent that was found through a magnet link, and the peer that described it. */
+  private record MagnetTorrent(Torrent torrent, List<InetSocketAddress> peers, PeerConnection connection) { }
+
+  public static void main(String[] args) {
+    System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
+    int status = 0;
+    try {
+      if (!run(args)) {
+        System.err.print(USAGE);
+        status = 2;
       }
-      System.out.println(gson.toJson(decoded));
+    } catch (IOException | IllegalArgumentException e) {
+      System.err.println("Error: " + describe(e));
+      status = 1;
+    } catch (InterruptedException e) {
+      status = 1;
+    }
+    System.exit(status);
+  }
 
-    } else if ("info".equals(command)) {
-      byte[] data = Files.readAllBytes(Path.of(args[1]));
-      int[] index = {0};
-      @SuppressWarnings("unchecked")
-      Map<String, Object> torrent = (Map<String, Object>) BencodeDecoder.decodeBytes(data, index);
-      String announce = new String((byte[]) torrent.get("announce"), StandardCharsets.UTF_8);
-      @SuppressWarnings("unchecked")
-      Map<String, Object> info = (Map<String, Object>) torrent.get("info");
-      long length = (Long) info.get("length");
-      byte[] infoBytes = TorrentParser.extractInfoBytes(data);
-      System.out.println("Tracker URL: " + announce);
-      System.out.println("Length: " + length);
-      System.out.println("Info Hash: " + ByteUtils.toHex(ByteUtils.sha1Hash(infoBytes)));
-      long pieceLength = (Long) info.get("piece length");
-      byte[] pieces = (byte[]) info.get("pieces");
-      System.out.println("Piece Length: " + pieceLength);
-      System.out.println("Piece Hashes:");
-      for (int i = 0; i < pieces.length; i += 20) {
-        StringBuilder pieceHex = new StringBuilder();
-        for (int j = i; j < i + 20; j++) pieceHex.append(String.format("%02x", pieces[j]));
-        System.out.println(pieceHex);
+  /** Runs a command. Returns false if the arguments are not valid. */
+  private static boolean run(String[] args) throws IOException, InterruptedException {
+    String command = args.length == 0 ? "" : args[0];
+    int count = switch (command) {
+      case "decode", "info", "peers", "magnet_parse", "magnet_handshake", "magnet_info" -> 2;
+      case "handshake" -> 3;
+      case "download", "magnet_download" -> 4;
+      case "download_piece", "magnet_download_piece" -> 5;
+      default -> -1;
+    };
+    if (args.length != count || (count >= 4 && !args[1].equals("-o"))) return false;
+
+    switch (command) {
+      case "decode" -> {
+        Object value = BencodeDecoder.decode(args[1].getBytes(StandardCharsets.UTF_8));
+        System.out.println(GSON.toJson(toText(value)));
       }
-
-    } else if ("peers".equals(command)) {
-      byte[] data = Files.readAllBytes(Path.of(args[1]));
-      int[] index = {0};
-      @SuppressWarnings("unchecked")
-      Map<String, Object> torrent = (Map<String, Object>) BencodeDecoder.decodeBytes(data, index);
-      String announce = new String((byte[]) torrent.get("announce"), StandardCharsets.UTF_8);
-      @SuppressWarnings("unchecked")
-      Map<String, Object> info = (Map<String, Object>) torrent.get("info");
-      long length = (Long) info.get("length");
-      byte[] infoHash = ByteUtils.sha1Hash(TorrentParser.extractInfoBytes(data));
-      byte[] peers = TrackerClient.queryTracker(announce, infoHash, length);
-      for (int i = 0; i < peers.length; i += 6) {
-        int ip = ByteBuffer.wrap(peers, i, 4).getInt();
-        int port = ((peers[i + 4] & 0xFF) << 8) | (peers[i + 5] & 0xFF);
-        System.out.printf("%d.%d.%d.%d:%d%n",
-            (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF, port);
-      }
-
-    } else if ("handshake".equals(command)) {
-      byte[] data = Files.readAllBytes(Path.of(args[1]));
-      String[] hostPort = args[2].split(":");
-      byte[] infoHash = ByteUtils.sha1Hash(TorrentParser.extractInfoBytes(data));
-      byte[] peerId = new byte[20];
-      new SecureRandom().nextBytes(peerId);
-      try (Socket socket = new Socket(hostPort[0], Integer.parseInt(hostPort[1]))) {
-        socket.getOutputStream().write(PeerProtocol.buildHandshake(infoHash, peerId, false));
-        socket.getOutputStream().flush();
-        byte[] response = ByteUtils.readFully(socket.getInputStream(), 68);
-        System.out.println("Peer ID: " + ByteUtils.toHex(Arrays.copyOfRange(response, 48, 68)));
-      }
-
-    } else if ("download_piece".equals(command)) {
-      String outputPath = args[2];
-      byte[] data = Files.readAllBytes(Path.of(args[3]));
-      int pieceIndex = Integer.parseInt(args[4]);
-      int[] index = {0};
-      @SuppressWarnings("unchecked")
-      Map<String, Object> torrent = (Map<String, Object>) BencodeDecoder.decodeBytes(data, index);
-      String announce = new String((byte[]) torrent.get("announce"), StandardCharsets.UTF_8);
-      @SuppressWarnings("unchecked")
-      Map<String, Object> info = (Map<String, Object>) torrent.get("info");
-      long totalLength = (Long) info.get("length");
-      long pieceLength = (Long) info.get("piece length");
-      byte[] pieces = (byte[]) info.get("pieces");
-      byte[] infoHash = ByteUtils.sha1Hash(TorrentParser.extractInfoBytes(data));
-      String[] peerAddr = TrackerClient.firstPeerAddress(TrackerClient.queryTracker(announce, infoHash, totalLength));
-      byte[] myPeerId = new byte[20];
-      new SecureRandom().nextBytes(myPeerId);
-      int numPieces = pieces.length / 20;
-      long actualPieceLen = (pieceIndex == numPieces - 1)
-          ? totalLength - (long) pieceIndex * pieceLength : pieceLength;
-      try (Socket socket = new Socket(peerAddr[0], Integer.parseInt(peerAddr[1]))) {
-        OutputStream out = socket.getOutputStream();
-        InputStream in = socket.getInputStream();
-        out.write(PeerProtocol.buildHandshake(infoHash, myPeerId, false));
-        out.flush();
-        ByteUtils.readFully(in, 68);
-        byte[] msg;
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null);
-        PeerProtocol.sendPeerMessage(out, 2, new byte[0]);
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 1);
-        byte[] pieceData = PeerProtocol.downloadPiece(in, out, pieceIndex, actualPieceLen);
-        byte[] expectedHash = Arrays.copyOfRange(pieces, pieceIndex * 20, pieceIndex * 20 + 20);
-        if (!Arrays.equals(expectedHash, ByteUtils.sha1Hash(pieceData))) {
-          throw new RuntimeException("Piece hash mismatch for piece " + pieceIndex);
-        }
-        Files.write(Path.of(outputPath), pieceData);
-        System.out.println("Piece " + pieceIndex + " downloaded to " + outputPath + ".");
-      }
-
-    } else if ("download".equals(command)) {
-      String outputPath = args[2];
-      byte[] data = Files.readAllBytes(Path.of(args[3]));
-      int[] index = {0};
-      @SuppressWarnings("unchecked")
-      Map<String, Object> torrent = (Map<String, Object>) BencodeDecoder.decodeBytes(data, index);
-      String announce = new String((byte[]) torrent.get("announce"), StandardCharsets.UTF_8);
-      @SuppressWarnings("unchecked")
-      Map<String, Object> info = (Map<String, Object>) torrent.get("info");
-      long totalLength = (Long) info.get("length");
-      long pieceLength = (Long) info.get("piece length");
-      byte[] pieces = (byte[]) info.get("pieces");
-      byte[] infoHash = ByteUtils.sha1Hash(TorrentParser.extractInfoBytes(data));
-      String[] peerAddr = TrackerClient.firstPeerAddress(TrackerClient.queryTracker(announce, infoHash, totalLength));
-      byte[] myPeerId = new byte[20];
-      new SecureRandom().nextBytes(myPeerId);
-      int numPieces = pieces.length / 20;
-      byte[] fileData = new byte[(int) totalLength];
-      try (Socket socket = new Socket(peerAddr[0], Integer.parseInt(peerAddr[1]))) {
-        OutputStream out = socket.getOutputStream();
-        InputStream in = socket.getInputStream();
-        out.write(PeerProtocol.buildHandshake(infoHash, myPeerId, false));
-        out.flush();
-        ByteUtils.readFully(in, 68);
-        byte[] msg;
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null);
-        PeerProtocol.sendPeerMessage(out, 2, new byte[0]);
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 1);
-        for (int pi = 0; pi < numPieces; pi++) {
-          long actualPieceLen = (pi == numPieces - 1)
-              ? totalLength - (long) pi * pieceLength : pieceLength;
-          byte[] pieceData = PeerProtocol.downloadPiece(in, out, pi, actualPieceLen);
-          byte[] expectedHash = Arrays.copyOfRange(pieces, pi * 20, pi * 20 + 20);
-          if (!Arrays.equals(expectedHash, ByteUtils.sha1Hash(pieceData))) {
-            throw new RuntimeException("Piece hash mismatch for piece " + pi);
-          }
-          System.arraycopy(pieceData, 0, fileData, (int) ((long) pi * pieceLength), (int) actualPieceLen);
+      case "info" -> printInfo(Torrent.fromFile(Path.of(args[1])));
+      case "peers" -> findPeers(Torrent.fromFile(Path.of(args[1]))).forEach(peer -> System.out.println(format(peer)));
+      case "handshake" -> {
+        byte[] infoHash = Torrent.fromFile(Path.of(args[1])).infoHash();
+        try (PeerConnection peer = new PeerConnection(parseAddress(args[2]), infoHash)) {
+          System.out.println("Peer ID: " + HEX.formatHex(peer.peerId()));
         }
       }
-      Files.write(Path.of(outputPath), fileData);
-      System.out.println("Downloaded " + args[3] + " to " + outputPath + ".");
-
-    } else if ("magnet_parse".equals(command)) {
-      String[] parts = TorrentParser.parseMagnetLink(args[1]);
-      if (parts[1] != null) System.out.println("Tracker URL: " + parts[1]);
-      if (parts[0] != null) System.out.println("Info Hash: " + parts[0]);
-
-    } else if ("magnet_handshake".equals(command)) {
-      String[] magnetParts = TorrentParser.parseMagnetLink(args[1]);
-      byte[] infoHash = ByteUtils.hexToBytes(magnetParts[0]);
-      String[] peerAddr = TrackerClient.firstPeerAddress(TrackerClient.queryTracker(magnetParts[1], infoHash, 999));
-      byte[] myPeerId = new byte[20];
-      new SecureRandom().nextBytes(myPeerId);
-      try (Socket socket = new Socket(peerAddr[0], Integer.parseInt(peerAddr[1]))) {
-        OutputStream out = socket.getOutputStream();
-        InputStream in = socket.getInputStream();
-        out.write(PeerProtocol.buildHandshake(infoHash, myPeerId, true));
-        out.flush();
-        byte[] peerHandshake = ByteUtils.readFully(in, 68);
-        System.out.println("Peer ID: " + ByteUtils.toHex(Arrays.copyOfRange(peerHandshake, 48, 68)));
-        byte[] msg;
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 5);
-        if ((peerHandshake[25] & 0x10) != 0) {
-          long utMetadataId = PeerProtocol.performExtensionHandshake(in, out);
-          System.out.println("Peer Metadata Extension ID: " + utMetadataId);
-        }
+      case "download", "download_piece" -> {
+        Torrent torrent = Torrent.fromFile(Path.of(args[3]));
+        Integer piece = count == 5 ? parsePiece(args[4], torrent) : null;
+        download(torrent, torrent.length() == 0 ? List.of() : findPeers(torrent), null, piece, args);
       }
-
-    } else if ("magnet_info".equals(command)) {
-      String[] magnetParts = TorrentParser.parseMagnetLink(args[1]);
-      byte[] infoHash = ByteUtils.hexToBytes(magnetParts[0]);
-      String[] peerAddr = TrackerClient.firstPeerAddress(TrackerClient.queryTracker(magnetParts[1], infoHash, 999));
-      byte[] myPeerId = new byte[20];
-      new SecureRandom().nextBytes(myPeerId);
-      try (Socket socket = new Socket(peerAddr[0], Integer.parseInt(peerAddr[1]))) {
-        OutputStream out = socket.getOutputStream();
-        InputStream in = socket.getInputStream();
-        out.write(PeerProtocol.buildHandshake(infoHash, myPeerId, true));
-        out.flush();
-        byte[] peerHandshake = ByteUtils.readFully(in, 68);
-        byte[] msg;
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 5);
-        if ((peerHandshake[25] & 0x10) != 0) {
-          long utMetadataId = PeerProtocol.performExtensionHandshake(in, out);
-          byte[] infoBytes = PeerProtocol.fetchMetadata(in, out, utMetadataId);
-          int[] infoIdx = {0};
-          @SuppressWarnings("unchecked")
-          Map<String, Object> info = (Map<String, Object>) BencodeDecoder.decodeBytes(infoBytes, infoIdx);
-          System.out.println("Tracker URL: " + magnetParts[1]);
-          System.out.println("Length: " + info.get("length"));
-          System.out.println("Info Hash: " + ByteUtils.toHex(ByteUtils.sha1Hash(infoBytes)));
-          System.out.println("Piece Length: " + info.get("piece length"));
-          System.out.println("Piece Hashes:");
-          byte[] pieces = (byte[]) info.get("pieces");
-          for (int i = 0; i < pieces.length; i += 20) {
-            StringBuilder pieceHex = new StringBuilder();
-            for (int j = i; j < i + 20; j++) pieceHex.append(String.format("%02x", pieces[j]));
-            System.out.println(pieceHex);
-          }
-        }
+      case "magnet_parse" -> {
+        MagnetLink link = MagnetLink.parse(args[1]);
+        link.trackers().forEach(tracker -> System.out.println("Tracker URL: " + tracker));
+        System.out.println("Info Hash: " + HEX.formatHex(link.infoHash()));
       }
-
-    } else if ("magnet_download_piece".equals(command)) {
-      String outputPath = args[2];
-      int pieceIndex = Integer.parseInt(args[4]);
-      String[] magnetParts = TorrentParser.parseMagnetLink(args[3]);
-      byte[] infoHash = ByteUtils.hexToBytes(magnetParts[0]);
-      String[] peerAddr = TrackerClient.firstPeerAddress(TrackerClient.queryTracker(magnetParts[1], infoHash, 999));
-      byte[] myPeerId = new byte[20];
-      new SecureRandom().nextBytes(myPeerId);
-      try (Socket socket = new Socket(peerAddr[0], Integer.parseInt(peerAddr[1]))) {
-        OutputStream out = socket.getOutputStream();
-        InputStream in = socket.getInputStream();
-        out.write(PeerProtocol.buildHandshake(infoHash, myPeerId, true));
-        out.flush();
-        byte[] peerHandshake = ByteUtils.readFully(in, 68);
-        byte[] msg;
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 5);
-        if ((peerHandshake[25] & 0x10) == 0) throw new RuntimeException("Peer does not support extensions");
-        long utMetadataId = PeerProtocol.performExtensionHandshake(in, out);
-        byte[] infoBytes = PeerProtocol.fetchMetadata(in, out, utMetadataId);
-        int[] infoIdx = {0};
-        @SuppressWarnings("unchecked")
-        Map<String, Object> info = (Map<String, Object>) BencodeDecoder.decodeBytes(infoBytes, infoIdx);
-        long totalLength = (Long) info.get("length");
-        long pieceLength = (Long) info.get("piece length");
-        byte[] pieces = (byte[]) info.get("pieces");
-        PeerProtocol.sendPeerMessage(out, 2, new byte[0]);
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 1);
-        int numPieces = pieces.length / 20;
-        long actualPieceLen = (pieceIndex == numPieces - 1)
-            ? totalLength - (long) pieceIndex * pieceLength : pieceLength;
-        byte[] pieceData = PeerProtocol.downloadPiece(in, out, pieceIndex, actualPieceLen);
-        byte[] expectedHash = Arrays.copyOfRange(pieces, pieceIndex * 20, pieceIndex * 20 + 20);
-        if (!Arrays.equals(expectedHash, ByteUtils.sha1Hash(pieceData))) {
-          throw new RuntimeException("Piece hash mismatch for piece " + pieceIndex);
-        }
-        Files.write(Path.of(outputPath), pieceData);
-        System.out.println("Piece " + pieceIndex + " downloaded to " + outputPath + ".");
+      case "magnet_handshake" -> {
+        MagnetLink link = MagnetLink.parse(args[1]);
+        List<InetSocketAddress> peers = TrackerClient.findPeers(link.trackers(), link.infoHash(), UNKNOWN_LENGTH);
+        List<String> lines = firstResult(peers, link.infoHash(), peer -> {
+          String id = "Peer ID: " + HEX.formatHex(peer.peerId());
+          return peer.supportsExtensions() ? List.of(id, "Peer Metadata Extension ID: " + peer.metadataId()) : List.of(id);
+        });
+        lines.forEach(System.out::println);
       }
-
-    } else if ("magnet_download".equals(command)) {
-      String outputPath = args[2];
-      String magnetLink = args[3];
-      String[] magnetParts = TorrentParser.parseMagnetLink(magnetLink);
-      byte[] infoHash = ByteUtils.hexToBytes(magnetParts[0]);
-      String[] peerAddr = TrackerClient.firstPeerAddress(TrackerClient.queryTracker(magnetParts[1], infoHash, 999));
-      byte[] myPeerId = new byte[20];
-      new SecureRandom().nextBytes(myPeerId);
-      try (Socket socket = new Socket(peerAddr[0], Integer.parseInt(peerAddr[1]))) {
-        OutputStream out = socket.getOutputStream();
-        InputStream in = socket.getInputStream();
-        out.write(PeerProtocol.buildHandshake(infoHash, myPeerId, true));
-        out.flush();
-        byte[] peerHandshake = ByteUtils.readFully(in, 68);
-        byte[] msg;
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 5);
-        if ((peerHandshake[25] & 0x10) == 0) throw new RuntimeException("Peer does not support extensions");
-        long utMetadataId = PeerProtocol.performExtensionHandshake(in, out);
-        byte[] infoBytes = PeerProtocol.fetchMetadata(in, out, utMetadataId);
-        int[] infoIdx = {0};
-        @SuppressWarnings("unchecked")
-        Map<String, Object> info = (Map<String, Object>) BencodeDecoder.decodeBytes(infoBytes, infoIdx);
-        long totalLength = (Long) info.get("length");
-        long pieceLength = (Long) info.get("piece length");
-        byte[] pieces = (byte[]) info.get("pieces");
-        PeerProtocol.sendPeerMessage(out, 2, new byte[0]);
-        do { msg = PeerProtocol.readPeerMessage(in); } while (msg == null || msg[0] != 1);
-        int numPieces = pieces.length / 20;
-        byte[] fileData = new byte[(int) totalLength];
-        for (int pi = 0; pi < numPieces; pi++) {
-          long actualPieceLen = (pi == numPieces - 1)
-              ? totalLength - (long) pi * pieceLength : pieceLength;
-          byte[] pieceData = PeerProtocol.downloadPiece(in, out, pi, actualPieceLen);
-          byte[] expectedHash = Arrays.copyOfRange(pieces, pi * 20, pi * 20 + 20);
-          if (!Arrays.equals(expectedHash, ByteUtils.sha1Hash(pieceData))) {
-            throw new RuntimeException("Piece hash mismatch for piece " + pi);
-          }
-          System.arraycopy(pieceData, 0, fileData, (int) ((long) pi * pieceLength), (int) actualPieceLen);
-        }
-        Files.write(Path.of(outputPath), fileData);
-        System.out.println("Downloaded " + magnetLink + " to " + outputPath + ".");
+      case "magnet_info" -> printInfo(resolve(args[1]).torrent());
+      case "magnet_download", "magnet_download_piece" -> {
+        MagnetTorrent magnet = resolve(args[3]);
+        Integer piece = count == 5 ? parsePiece(args[4], magnet.torrent()) : null;
+        download(magnet.torrent(), magnet.peers(), magnet.connection(), piece, args);
       }
+      default -> throw new IllegalStateException(command);
+    }
+    return true;
+  }
 
-    } else {
-      System.out.println("Unknown command: " + command);
+  private static void printInfo(Torrent torrent) {
+    torrent.trackers().stream().limit(1).forEach(tracker -> System.out.println("Tracker URL: " + tracker));
+    System.out.println("Length: " + torrent.length());
+    System.out.println("Info Hash: " + HEX.formatHex(torrent.infoHash()));
+    System.out.println("Piece Length: " + torrent.pieceLength());
+    System.out.println("Piece Hashes:");
+    for (int i = 0; i < torrent.pieceCount(); i++) System.out.println(HEX.formatHex(torrent.pieceHash(i)));
+  }
+
+  /** Downloads one piece, or the whole file if {@code piece} is null. */
+  private static void download(Torrent torrent, List<InetSocketAddress> peers, PeerConnection open, Integer piece,
+      String[] args) throws IOException, InterruptedException {
+    Path output = Path.of(args[2]).toAbsolutePath();
+    if (Files.isDirectory(output)) throw new IOException(output + " is a directory");
+    // Until the download is complete, keep the data apart from a file that may exist already.
+    Path temporary = Files.createFile(output.resolveSibling(
+        "." + output.getFileName() + "." + ProcessHandle.current().pid() + ".part"));
+    try {
+      try (FileChannel file = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
+        List<Integer> pieces = piece != null ? List.of(piece) : IntStream.range(0, torrent.pieceCount()).boxed().toList();
+        long start = (long) pieces.stream().findFirst().orElse(0) * torrent.pieceLength();
+        Downloader.download(torrent, pieces, peers, open, (index, data) -> {
+          ByteBuffer buffer = ByteBuffer.wrap(data);
+          long position = (long) index * torrent.pieceLength() - start;
+          while (buffer.hasRemaining()) position += file.write(buffer, position);
+        });
+      }
+      Files.move(temporary, output, StandardCopyOption.REPLACE_EXISTING);
+    } finally {
+      Files.deleteIfExists(temporary);
+    }
+    System.out.println(piece != null
+        ? "Piece " + piece + " downloaded to " + args[2] + "."
+        : "Downloaded " + args[3] + " to " + args[2] + ".");
+  }
+
+  private static MagnetTorrent resolve(String text) throws IOException, InterruptedException {
+    MagnetLink link = MagnetLink.parse(text);
+    List<InetSocketAddress> peers = TrackerClient.findPeers(link.trackers(), link.infoHash(), UNKNOWN_LENGTH);
+    return firstResult(peers, link.infoHash(),
+        peer -> new MagnetTorrent(Torrent.fromInfo(peer.fetchMetadata(), link.trackers()), peers, peer));
+  }
+
+  private interface PeerTask<T> {
+    T run(PeerConnection peer) throws IOException;
+  }
+
+  /** Asks all peers at once and returns the first answer. The connection it came from stays open. */
+  private static <T> T firstResult(List<InetSocketAddress> peers, byte[] infoHash, PeerTask<T> task)
+      throws IOException, InterruptedException {
+    ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    try {
+      return executor.invokeAny(peers.stream().map(address -> (Callable<T>) () -> {
+        PeerConnection peer = new PeerConnection(address, infoHash);
+        try {
+          return task.run(peer);
+        } catch (IOException | RuntimeException e) {
+          peer.close();
+          throw new IOException(format(address) + ": " + describe(e), e);
+        }
+      }).toList());
+    } catch (ExecutionException e) {
+      throw new IOException("No peer answered: " + describe(e.getCause()), e);
+    } finally {
+      executor.shutdownNow();
     }
   }
-}
 
+  private static List<InetSocketAddress> findPeers(Torrent torrent) throws IOException, InterruptedException {
+    return TrackerClient.findPeers(torrent.trackers(), torrent.infoHash(), torrent.length());
+  }
+
+  private static int parsePiece(String text, Torrent torrent) {
+    int piece = Integer.parseInt(text);
+    if (piece < 0 || piece >= torrent.pieceCount()) {
+      throw new IllegalArgumentException("The torrent has " + torrent.pieceCount() + " pieces, numbered from 0");
+    }
+    return piece;
+  }
+
+  private static InetSocketAddress parseAddress(String text) {
+    int colon = text.lastIndexOf(':');
+    if (colon < 0) throw new IllegalArgumentException("Expected <host>:<port> instead of " + text);
+    return new InetSocketAddress(text.substring(0, colon), Integer.parseInt(text.substring(colon + 1)));
+  }
+
+  /** Formats an address without looking up a name for it. */
+  static String format(InetSocketAddress address) {
+    String host = address.getAddress() == null ? address.getHostString() : address.getAddress().getHostAddress();
+    return (host.contains(":") ? "[" + host + "]" : host) + ":" + address.getPort();
+  }
+
+  static String describe(Throwable e) {
+    if (e instanceof NoSuchFileException) return "File not found: " + e.getMessage();
+    return e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+  }
+
+  /** Converts byte strings to text, for output as JSON. */
+  private static Object toText(Object value) {
+    return switch (value) {
+      case byte[] bytes -> new String(bytes, StandardCharsets.UTF_8);
+      case List<?> list -> list.stream().map(Main::toText).toList();
+      case Map<?, ?> map -> {
+        Map<Object, Object> converted = new LinkedHashMap<>();
+        map.forEach((key, item) -> converted.put(key, toText(item)));
+        yield converted;
+      }
+      default -> value;
+    };
+  }
+}
