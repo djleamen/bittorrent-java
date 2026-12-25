@@ -1,3 +1,4 @@
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -5,90 +6,115 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Decodes bencoded data from strings or byte arrays. */
+/**
+ * Decodes bencoded data. Integers become {@code Long}, strings {@code byte[]} (they can hold
+ * any bytes), lists {@code List} and dictionaries {@code Map}.
+ */
 public class BencodeDecoder {
+  private static final int MAX_DEPTH = 100;
 
-  public static Object decodeBencode(String bencodedString) {
-    int[] index = {0};
-    return decode(bencodedString, index);
+  private final byte[] data;
+  private int position;
+  private int depth;
+
+  public BencodeDecoder(byte[] data, int position) {
+    this.data = data;
+    this.position = position;
   }
 
-  public static Object decodeBytes(byte[] data, int[] index) {
-    byte c = data[index[0]];
-    if (c == 'i') {
-      index[0]++;
-      int end = index[0];
-      while (data[end] != 'e') end++;
-      long val = Long.parseLong(new String(data, index[0], end - index[0], StandardCharsets.US_ASCII));
-      index[0] = end + 1;
-      return val;
-    } else if (c == 'l') {
-      index[0]++;
-      List<Object> list = new ArrayList<>();
-      while (data[index[0]] != 'e') {
-        list.add(decodeBytes(data, index));
+  /** Decodes data that holds exactly one value. */
+  public static Object decode(byte[] data) throws IOException {
+    BencodeDecoder decoder = new BencodeDecoder(data, 0);
+    Object value = decoder.next();
+    if (decoder.position != data.length) throw decoder.error("unexpected data after the value");
+    return value;
+  }
+
+  /** The index of the first byte that has not been decoded. */
+  public int position() {
+    return position;
+  }
+
+  /** Decodes the next value. */
+  public Object next() throws IOException {
+    byte type = peek();
+    if (type >= '0' && type <= '9') return string();
+    position++;
+    return switch (type) {
+      case 'i' -> number('e');
+      case 'l' -> {
+        enter();
+        List<Object> list = new ArrayList<>();
+        while (!atEnd()) list.add(next());
+        yield list;
       }
-      index[0]++;
-      return list;
-    } else if (c == 'd') {
-      index[0]++;
-      Map<String, Object> map = new LinkedHashMap<>();
-      while (data[index[0]] != 'e') {
-        byte[] keyBytes = (byte[]) decodeBytes(data, index);
-        String key = new String(keyBytes, StandardCharsets.UTF_8);
-        Object value = decodeBytes(data, index);
-        map.put(key, value);
+      case 'd' -> {
+        enter();
+        Map<String, Object> map = new LinkedHashMap<>();
+        while (!atEnd()) map.put(new String(string(), StandardCharsets.UTF_8), next());
+        yield map;
       }
-      index[0]++;
-      return map;
-    } else if (c >= '0' && c <= '9') {
-      int colon = index[0];
-      while (data[colon] != ':') colon++;
-      int length = Integer.parseInt(new String(data, index[0], colon - index[0], StandardCharsets.US_ASCII));
-      index[0] = colon + 1;
-      byte[] bytes = Arrays.copyOfRange(data, index[0], index[0] + length);
-      index[0] += length;
-      return bytes;
-    } else {
-      throw new RuntimeException("Unexpected token at index " + index[0]);
+      default -> {
+        position--;
+        throw error("unexpected byte");
+      }
+    };
+  }
+
+  /** Decodes a dictionary, and returns the encoded bytes of the value of {@code key}. */
+  public static byte[] encodedValue(byte[] data, String key) throws IOException {
+    BencodeDecoder decoder = new BencodeDecoder(data, 0);
+    if (decoder.peek() != 'd') throw decoder.error("expected a dictionary");
+    decoder.position++;
+    decoder.enter();
+    while (!decoder.atEnd()) {
+      String name = new String(decoder.string(), StandardCharsets.UTF_8);
+      int start = decoder.position;
+      decoder.next();
+      if (name.equals(key)) return Arrays.copyOfRange(data, start, decoder.position);
+    }
+    throw new IOException("'" + key + "' is missing");
+  }
+
+  private byte[] string() throws IOException {
+    if (peek() < '0' || peek() > '9') throw error("expected a string");
+    long length = number(':');
+    if (length > data.length - position) throw error("the string is longer than the data");
+    byte[] value = Arrays.copyOfRange(data, position, position + (int) length);
+    position += (int) length;
+    return value;
+  }
+
+  private long number(char end) throws IOException {
+    int start = position;
+    while (peek() != end) position++;
+    String digits = new String(data, start, position++ - start, StandardCharsets.US_ASCII);
+    try {
+      return Long.parseLong(digits);
+    } catch (NumberFormatException e) {
+      position = start;
+      throw error("invalid number");
     }
   }
 
-  public static Object decode(String s, int[] index) {
-    char c = s.charAt(index[0]);
-    if (c == 'i') {
-      index[0]++;
-      int end = s.indexOf('e', index[0]);
-      long val = Long.parseLong(s.substring(index[0], end));
-      index[0] = end + 1;
-      return val;
-    } else if (c == 'l') {
-      index[0]++;
-      List<Object> list = new ArrayList<>();
-      while (s.charAt(index[0]) != 'e') {
-        list.add(decode(s, index));
-      }
-      index[0]++;
-      return list;
-    } else if (c == 'd') {
-      index[0]++;
-      Map<String, Object> map = new LinkedHashMap<>();
-      while (s.charAt(index[0]) != 'e') {
-        String key = (String) decode(s, index);
-        Object value = decode(s, index);
-        map.put(key, value);
-      }
-      index[0]++;
-      return map;
-    } else if (Character.isDigit(c)) {
-      int colon = s.indexOf(':', index[0]);
-      int length = Integer.parseInt(s.substring(index[0], colon));
-      index[0] = colon + 1;
-      String str = s.substring(index[0], index[0] + length);
-      index[0] += length;
-      return str;
-    } else {
-      throw new RuntimeException("Unexpected token at index " + index[0]);
-    }
+  private void enter() throws IOException {
+    if (++depth > MAX_DEPTH) throw error("the data is nested too deeply");
+  }
+
+  /** Moves past the end marker of a list or dictionary, if it is next. */
+  private boolean atEnd() throws IOException {
+    if (peek() != 'e') return false;
+    position++;
+    depth--;
+    return true;
+  }
+
+  private byte peek() throws IOException {
+    if (position >= data.length) throw error("unexpected end of data");
+    return data[position];
+  }
+
+  private IOException error(String message) {
+    return new IOException("Invalid bencoded data at byte " + position + ": " + message);
   }
 }
